@@ -252,29 +252,42 @@ class CronJobManager(object):
                 )
             )
 
-        with self.lock_class(cron_job_class, self.silent):
-            self.cron_job = cron_job_class()
+        try:
+            with self.lock_class(cron_job_class, self.silent):
+                self.cron_job = cron_job_class()
 
-            if self.should_run_now(force):
-                if not self.dry_run:
-                    logger.debug(
-                        "Running cron: %s code %s",
-                        cron_job_class.__name__,
-                        self.cron_job.code,
-                    )
-                    self.make_log('Job in progress', success=True)
-                    self.msg = self.cron_job.do()
-                    self.make_log(self.msg, success=True)
-                    self.cron_job.set_prev_success_cron(
-                        self.previously_ran_successful_cron
-                    )
-                if not self.silent:
-                    self.stdout.write(
-                        u"[\N{HEAVY CHECK MARK}] {0}\n".format(self.cron_job.code)
-                    )
-                self._remove_old_success_job_logs(cron_job_class)
-            elif not self.silent:
-                self.stdout.write(u"[ ] {0}\n".format(self.cron_job.code))
+                if self.should_run_now(force):
+                    if not self.dry_run:
+                        logger.debug(
+                            "Running cron: %s code %s",
+                            cron_job_class.__name__,
+                            self.cron_job.code,
+                        )
+                        self.make_log('Job in progress', success=True)
+                        self.msg = self.cron_job.do()
+                        self.make_log(self.msg, success=True)
+                        self.cron_job.set_prev_success_cron(
+                            self.previously_ran_successful_cron
+                        )
+                    if not self.silent:
+                        self.stdout.write(
+                            u"[\N{HEAVY CHECK MARK}] {0}\n".format(self.cron_job.code)
+                        )
+                    self._remove_old_success_job_logs(cron_job_class)
+                elif not self.silent:
+                    self.stdout.write(u"[ ] {0}\n".format(self.cron_job.code))
+        except self.lock_class.LockFailedException:
+            # Lock was not acquired — task is skipped because another instance
+            # is already running.  Log for traceability; do NOT create a
+            # CronJobLog row (the job did not actually execute).
+            if not self.silent:
+                logger.info(
+                    "%s: skipped (lock held by another instance)",
+                    cron_job_class.code,
+                )
+                self.stdout.write(
+                    u"[\N{LOCK}] {0}: locked, skipped\n".format(cron_job_class.code)
+                )
 
     def get_lock_class(self):
         name = getattr(settings, 'DJANGO_CRON_LOCK_BACKEND', DEFAULT_LOCK_BACKEND)

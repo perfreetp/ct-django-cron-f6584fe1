@@ -89,3 +89,35 @@ class RunEveryMinuteAndRemoveOldLogs(CronJobBase):
 
     def do(self):
         pass
+
+
+# ---------------------------------------------------------------------------
+# Cron jobs used by lock lifecycle tests
+# ---------------------------------------------------------------------------
+
+class Wait1secCronJob(CronJobBase):
+    """Short sleep — used for concurrency tests where Wait3sec is too slow."""
+    code = 'test_wait_1_second'
+    schedule = Schedule(run_every_mins=0)
+
+    def do(self):
+        sleep(1)
+
+
+class RaisingCronJob(CronJobBase):
+    """Always raises — used to test that locks are released on abnormal exit."""
+    code = 'test_raising_cron'
+    schedule = Schedule(run_every_mins=0)
+
+    def do(self):
+        raise RuntimeError("Simulated cron failure")
+
+
+class ShortTimeoutCronJob(CronJobBase):
+    """Cron with a very short lock timeout (5 s) for stale-lock tests."""
+    code = 'test_short_timeout_cron'
+    schedule = Schedule(run_every_mins=0)
+    DJANGO_CRON_LOCK_TIME = 5
+
+    def do(self):
+        pass

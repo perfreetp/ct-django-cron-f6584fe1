@@ -25,7 +25,7 @@ class Migration(migrations.Migration):
                 ('start_time', models.DateTimeField(db_index=True)),
                 ('end_time', models.DateTimeField(db_index=True)),
                 ('is_success', models.BooleanField(default=False)),
-                ('message', models.TextField(max_length=1000, blank=True)),
+                ('message', models.TextField(blank=True)),
                 (
                     'ran_at_time',
                     models.TimeField(
@@ -34,14 +34,16 @@ class Migration(migrations.Migration):
                 ),
             ],
         ),
-        migrations.AlterIndexTogether(
-            name='cronjoblog',
-            index_together=set(
-                [
-                    ('code', 'is_success', 'ran_at_time'),
-                    ('code', 'start_time', 'ran_at_time'),
-                    ('code', 'start_time'),
-                ]
-            ),
+        migrations.AddIndex(
+            model_name='cronjoblog',
+            index=models.Index(fields=['code', 'is_success', 'ran_at_time'], name='django_cron_code_is__idx1'),
+        ),
+        migrations.AddIndex(
+            model_name='cronjoblog',
+            index=models.Index(fields=['code', 'start_time', 'ran_at_time'], name='django_cron_code_st__idx2'),
+        ),
+        migrations.AddIndex(
+            model_name='cronjoblog',
+            index=models.Index(fields=['code', 'start_time'], name='django_cron_code_st__idx3'),
         ),
     ]
