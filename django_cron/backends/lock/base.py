@@ -1,3 +1,6 @@
+import uuid
+
+
 class DjangoCronJobLock(object):
     """
     The lock class to use in runcrons management command.
@@ -25,12 +28,15 @@ class DjangoCronJobLock(object):
             * self.job_code
             * self.parallel
             * self.silent
+            * self.lock_token
         for you. The rest is backend-specific.
         """
         self.job_name = '.'.join([cron_class.__module__, cron_class.__name__])
         self.job_code = cron_class.code
         self.parallel = getattr(cron_class, 'ALLOW_PARALLEL_RUNS', False)
         self.silent = silent
+        self._lock_acquired = False
+        self.lock_token = str(uuid.uuid4())
 
     def lock(self):
         """
@@ -58,9 +64,12 @@ class DjangoCronJobLock(object):
         return "%s: lock found. Will try later." % self.job_name
 
     def __enter__(self):
-        if not self.parallel and not self.lock():
-            raise self.LockFailedException(self.lock_failed_message())
+        if not self.parallel:
+            if not self.lock():
+                raise self.LockFailedException(self.lock_failed_message())
+            self._lock_acquired = True
 
     def __exit__(self, type, value, traceback):
-        if not self.parallel:
+        if not self.parallel and self._lock_acquired:
             self.release()
+            self._lock_acquired = False

@@ -22,16 +22,20 @@ class CacheLock(DjangoCronJobLock):
 
     def lock(self):
         """
-        This method sets a cache variable to mark current job as "already running".
+        Atomically acquire the lock using cache.add().
+        cache.add() only sets the value if the key does not already exist,
+        preventing the race condition of separate get+set calls.
         """
-        if self.cache.get(self.lock_name):
-            return False
-        else:
-            self.cache.set(self.lock_name, timezone.now(), self.timeout)
-            return True
+        lock_value = {
+            'token': self.lock_token,
+            'locked_at': timezone.now().isoformat(),
+        }
+        return self.cache.add(self.lock_name, lock_value, self.timeout)
 
     def release(self):
-        self.cache.delete(self.lock_name)
+        existing = self.cache.get(self.lock_name)
+        if existing and isinstance(existing, dict) and existing.get('token') == self.lock_token:
+            self.cache.delete(self.lock_name)
 
     def lock_failed_message(self):
         started = self.get_running_lock_date()
@@ -67,8 +71,15 @@ class CacheLock(DjangoCronJobLock):
         return timeout
 
     def get_running_lock_date(self):
-        date = self.cache.get(self.lock_name)
-        if date and not timezone.is_aware(date):
-            tz = timezone.get_current_timezone()
-            date = timezone.make_aware(date, tz)
-        return date
+        data = self.cache.get(self.lock_name)
+        if data and isinstance(data, dict):
+            locked_at = data.get('locked_at')
+            if locked_at:
+                return locked_at
+        if data and not isinstance(data, dict):
+            date = data
+            if not timezone.is_aware(date):
+                tz = timezone.get_current_timezone()
+                date = timezone.make_aware(date, tz)
+            return date
+        return None

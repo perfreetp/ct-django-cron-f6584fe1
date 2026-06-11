@@ -24,13 +24,10 @@ class CronJobLog(models.Model):
         return "%s (%s)" % (self.code, "Success" if self.is_success else "Fail")
 
     class Meta:
-        index_together = [
-            ('code', 'is_success', 'ran_at_time'),
-            ('code', 'start_time', 'ran_at_time'),
-            (
-                'code',
-                'start_time',
-            ),  # useful when finding latest run (order by start_time) of cron
+        indexes = [
+            models.Index(fields=['code', 'is_success', 'ran_at_time']),
+            models.Index(fields=['code', 'start_time', 'ran_at_time']),
+            models.Index(fields=['code', 'start_time']),
         ]
         app_label = 'django_cron'
 
@@ -38,3 +35,9 @@ class CronJobLog(models.Model):
 class CronJobLock(models.Model):
     job_name = models.CharField(max_length=200, unique=True)
     locked = models.BooleanField(default=False)
+    locked_by = models.CharField(max_length=200, default='', blank=True)
+    locked_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = 'django_cron'

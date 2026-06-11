@@ -1,5 +1,7 @@
 import datetime
 import threading
+import tempfile
+import shutil
 from time import sleep
 from datetime import timedelta
 from unittest import skip
@@ -14,9 +16,13 @@ from django.test.utils import override_settings
 from django.test.client import Client
 from django.urls import reverse
 from django.contrib.auth.models import User
+from django.utils import timezone
 
 from django_cron.helpers import humanize_duration
 from django_cron.models import CronJobLog, CronJobLock
+from django_cron.backends.lock.cache import CacheLock
+from django_cron.backends.lock.database import DatabaseLock
+from django_cron.backends.lock.file import FileLock
 import test_crons
 
 
@@ -271,7 +277,9 @@ class TestRunCrons(TransactionTestCase):
 
     def run_cronjob_in_thread(self, logs_count):
         self._call(self.wait_3sec_cron)
-        self.assertEqual(CronJobLog.objects.all().count(), logs_count + 1)
+        self.assertEqual(
+            CronJobLog.objects.filter(is_success=True).count(), logs_count + 1
+        )
         db.close_old_connections()
 
     def test_cache_locking_backend(self):
@@ -285,7 +293,7 @@ class TestRunCrons(TransactionTestCase):
         sleep(0.1)  # to avoid race condition
         self._call(self.wait_3sec_cron)
         t.join(10)
-        self.assertEqual(CronJobLog.objects.all().count(), 1)
+        self.assertEqual(CronJobLog.objects.filter(is_success=True).count(), 1)
 
     # TODO: this test doesn't pass - seems that second cronjob is locking file
     # however it should throw an exception that file is locked by other cronjob
@@ -370,3 +378,266 @@ class TestCronLoop(TransactionTestCase):
             cron_classes=[self.success_cron, self.success_cron], repeat=2, sleep=1
         )
         self.assertEqual(CronJobLog.objects.all().count(), 4)
+
+
+class TestLockLifecycle(TransactionTestCase):
+
+    def setUp(self):
+        CronJobLog.objects.all().delete()
+        CronJobLock.objects.all().delete()
+        from django.core.cache import caches
+        self.cache = caches['default']
+        self.cache.clear()
+        self.lockfile_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        self.cache.clear()
+        shutil.rmtree(self.lockfile_dir, ignore_errors=True)
+
+    # ---- Cache Lock: concurrency ----
+
+    def test_cache_lock_concurrent(self):
+        lock1 = CacheLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock1.lock())
+
+        lock2 = CacheLock(test_crons.TestSlowCronJob, True)
+        self.assertFalse(lock2.lock())
+
+        lock1.release()
+
+        lock3 = CacheLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock3.lock())
+        lock3.release()
+
+    def test_cache_lock_concurrent_threads(self):
+        results = {}
+        barrier = threading.Event()
+
+        def hold_lock():
+            lock = CacheLock(test_crons.TestSlowCronJob, True)
+            results['acquired'] = lock.lock()
+            barrier.set()
+            sleep(1)
+            lock.release()
+
+        t = threading.Thread(target=hold_lock)
+        t.daemon = True
+        t.start()
+        barrier.wait(5)
+
+        lock2 = CacheLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(results['acquired'])
+        self.assertFalse(lock2.lock())
+
+        t.join(5)
+
+    # ---- Cache Lock: exception release ----
+
+    def test_cache_lock_release_on_exception(self):
+        call('runcrons', 'test_crons.TestCrashCronJob', force=True)
+        lock = CacheLock(test_crons.TestCrashCronJob, True)
+        self.assertTrue(lock.lock())
+        lock.release()
+
+    # ---- Cache Lock: token ownership ----
+
+    def test_cache_lock_release_does_not_clear_others(self):
+        lock1 = CacheLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock1.lock())
+
+        lock2 = CacheLock(test_crons.TestSlowCronJob, True)
+        lock2.release()
+
+        lock3 = CacheLock(test_crons.TestSlowCronJob, True)
+        self.assertFalse(lock3.lock())
+
+        lock1.release()
+
+    # ---- Database Lock: concurrency ----
+
+    def test_database_lock_concurrent(self):
+        lock1 = DatabaseLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock1.lock())
+
+        lock2 = DatabaseLock(test_crons.TestSlowCronJob, True)
+        self.assertFalse(lock2.lock())
+
+        lock1.release()
+
+        lock3 = DatabaseLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock3.lock())
+        lock3.release()
+
+    # ---- Database Lock: expired lock takeover ----
+
+    def test_database_expired_lock_takeover(self):
+        job_name = '.'.join([
+            test_crons.TestSlowCronJob.__module__,
+            test_crons.TestSlowCronJob.__name__,
+        ])
+        CronJobLock.objects.create(
+            job_name=job_name,
+            locked=True,
+            locked_by='old-dead-token',
+            locked_at=timezone.now() - timedelta(hours=25),
+            expires_at=timezone.now() - timedelta(hours=1),
+        )
+
+        lock = DatabaseLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock.lock())
+
+        db_lock = CronJobLock.objects.get(job_name=job_name)
+        self.assertEqual(db_lock.locked_by, lock.lock_token)
+        lock.release()
+
+    def test_database_fresh_lock_not_stolen(self):
+        job_name = '.'.join([
+            test_crons.TestSlowCronJob.__module__,
+            test_crons.TestSlowCronJob.__name__,
+        ])
+        CronJobLock.objects.create(
+            job_name=job_name,
+            locked=True,
+            locked_by='active-holder-token',
+            locked_at=timezone.now(),
+            expires_at=timezone.now() + timedelta(hours=24),
+        )
+
+        lock = DatabaseLock(test_crons.TestSlowCronJob, True)
+        self.assertFalse(lock.lock())
+
+    # ---- Database Lock: exception release ----
+
+    @override_settings(
+        DJANGO_CRON_LOCK_BACKEND='django_cron.backends.lock.database.DatabaseLock'
+    )
+    def test_database_lock_release_on_exception(self):
+        call('runcrons', 'test_crons.TestCrashCronJob', force=True)
+        job_name = '.'.join([
+            test_crons.TestCrashCronJob.__module__,
+            test_crons.TestCrashCronJob.__name__,
+        ])
+        lock_obj = CronJobLock.objects.filter(job_name=job_name).first()
+        self.assertIsNotNone(lock_obj)
+        self.assertFalse(lock_obj.locked)
+
+    # ---- Database Lock: token ownership ----
+
+    def test_database_release_does_not_clear_others(self):
+        lock1 = DatabaseLock(test_crons.TestSlowCronJob, True)
+        self.assertTrue(lock1.lock())
+
+        lock2 = DatabaseLock(test_crons.TestSlowCronJob, True)
+        lock2.release()
+
+        job_name = '.'.join([
+            test_crons.TestSlowCronJob.__module__,
+            test_crons.TestSlowCronJob.__name__,
+        ])
+        db_lock = CronJobLock.objects.get(job_name=job_name)
+        self.assertTrue(db_lock.locked)
+        self.assertEqual(db_lock.locked_by, lock1.lock_token)
+
+        lock1.release()
+
+    # ---- File Lock: concurrency ----
+
+    def test_file_lock_concurrent(self):
+        with self.settings(DJANGO_CRON_LOCKFILE_PATH=self.lockfile_dir):
+            lock1 = FileLock(test_crons.TestSlowCronJob, True)
+            self.assertTrue(lock1.lock())
+
+            lock2 = FileLock(test_crons.TestSlowCronJob, True)
+            self.assertFalse(lock2.lock())
+
+            lock1.release()
+
+            lock3 = FileLock(test_crons.TestSlowCronJob, True)
+            self.assertTrue(lock3.lock())
+            lock3.release()
+
+    def test_file_lock_concurrent_threads(self):
+        lockfile_dir = self.lockfile_dir
+        results = {}
+        barrier = threading.Event()
+
+        def hold_lock():
+            with self.settings(DJANGO_CRON_LOCKFILE_PATH=lockfile_dir):
+                lock = FileLock(test_crons.TestSlowCronJob, True)
+                results['acquired'] = lock.lock()
+                barrier.set()
+                sleep(1)
+                if results['acquired']:
+                    lock.release()
+
+        with self.settings(DJANGO_CRON_LOCKFILE_PATH=lockfile_dir):
+            t = threading.Thread(target=hold_lock)
+            t.daemon = True
+            t.start()
+            barrier.wait(5)
+
+            lock2 = FileLock(test_crons.TestSlowCronJob, True)
+            self.assertTrue(results['acquired'])
+            self.assertFalse(lock2.lock())
+
+            t.join(5)
+
+    # ---- File Lock: exception release ----
+
+    def test_file_lock_release_on_exception(self):
+        with self.settings(
+            DJANGO_CRON_LOCKFILE_PATH=self.lockfile_dir,
+            DJANGO_CRON_LOCK_BACKEND='django_cron.backends.lock.file.FileLock',
+        ):
+            call('runcrons', 'test_crons.TestCrashCronJob', force=True)
+            lock = FileLock(test_crons.TestCrashCronJob, True)
+            self.assertTrue(lock.lock())
+            lock.release()
+
+    # ---- Lock skip logging ----
+
+    def test_lock_skip_creates_log(self):
+        lock_name = '.'.join([
+            test_crons.TestSuccessCronJob.__module__,
+            test_crons.TestSuccessCronJob.__name__,
+        ])
+        self.cache.set(
+            lock_name,
+            {'token': 'other-holder', 'locked_at': timezone.now().isoformat()},
+            60,
+        )
+
+        call('runcrons', 'test_crons.TestSuccessCronJob', force=True)
+
+        skip_logs = CronJobLog.objects.filter(message__startswith='LOCK_SKIP:')
+        self.assertEqual(skip_logs.count(), 1)
+        self.assertFalse(skip_logs.first().is_success)
+
+    def test_lock_skip_log_distinguishable(self):
+        with freeze_time("2014-01-01 00:00:00"):
+            call('runcrons', 'test_crons.Test5minsCronJob')
+        self.assertEqual(CronJobLog.objects.count(), 1)
+        self.assertEqual(
+            CronJobLog.objects.filter(message__startswith='LOCK_SKIP:').count(), 0
+        )
+
+        with freeze_time("2014-01-01 00:02:00"):
+            call('runcrons', 'test_crons.Test5minsCronJob')
+        self.assertEqual(CronJobLog.objects.count(), 1)
+
+        lock_name = '.'.join([
+            test_crons.Test5minsCronJob.__module__,
+            test_crons.Test5minsCronJob.__name__,
+        ])
+        self.cache.set(
+            lock_name,
+            {'token': 'other-holder', 'locked_at': timezone.now().isoformat()},
+            60,
+        )
+
+        with freeze_time("2014-01-01 00:06:00"):
+            call('runcrons', 'test_crons.Test5minsCronJob')
+
+        self.assertEqual(CronJobLog.objects.count(), 2)
+        skip_logs = CronJobLog.objects.filter(message__startswith='LOCK_SKIP:')
+        self.assertEqual(skip_logs.count(), 1)

@@ -209,9 +209,22 @@ class CronJobManager(object):
         if ex_type is None:
             return True
 
-        non_logging_exceptions = [BadCronJobError, self.lock_class.LockFailedException]
-
-        if ex_type in non_logging_exceptions:
+        if ex_type == self.lock_class.LockFailedException:
+            logger.warning("LOCK_SKIP %s: %s", self.cron_job_class.code, ex_value)
+            try:
+                self.cron_log.code = self.cron_job_class.code
+                self.cron_log.is_success = False
+                self.cron_log.message = "LOCK_SKIP: " + str(ex_value)
+                self.cron_log.end_time = get_current_time()
+                self.cron_log.save()
+            except Exception as e:
+                logger.error(
+                    "Error saving lock skip log for %s: %s",
+                    self.cron_job_class.code, e,
+                )
+            if not self.silent:
+                self.stdout.write("{0}\n".format(ex_value))
+        elif ex_type == BadCronJobError:
             if not self.silent:
                 self.stdout.write("{0}\n".format(ex_value))
                 logger.info(ex_value)
